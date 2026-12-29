@@ -472,7 +472,7 @@ struct
     let
       exception NegativeCycle
       val n = Vector.length adj
-      val macheps = 2.220446049250313E~16
+      val macheps = 1.0 / 4503599627370496.0
       val predW = Array.array (n, 0.0)       (* weight of the arc from pred *)
       val maxW =
         Vector.foldl

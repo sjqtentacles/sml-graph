@@ -330,6 +330,12 @@ struct
       val () = checkReal "maxFlow accepts a zero capacity"
                  (5.0, Graph.maxFlow (Graph.fromEdges true 2 [(0,1,5.0),(0,1,0.0)])
                          {source = 0, sink = 1})
+      (* Poly/ML 5.9.2 reads 2.220446049250313E~16, once the constant here, as half. *)
+      (* a cycle of weight -6 * 2^-52; the limit here is about -8 * 2^-52 *)
+      val drift = 6.0 / 4503599627370496.0
+      val () = checkBool "a cycle negative only by rounding is accepted"
+                 (true, Option.isSome (Graph.bellmanFord
+                          (Graph.fromEdges true 2 [(0,1,1.0), (1,0,~1.0 - drift)]) 0))
     in
       ()
     end
