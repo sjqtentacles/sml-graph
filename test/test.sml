@@ -253,6 +253,89 @@ struct
       (* Johnson returns NONE on a negative cycle. *)
       val () = checkBool "johnson detects negative cycle"
                  (true, Graph.johnson gneg = NONE)
+
+      val () = section "zero-weight cycles with decimal weights"
+      (* Each cycle weighs exactly 0, but the running distance around it is
+         rounded down by an ulp per trip. *)
+      val gz = Graph.fromEdges true 4 [(0,1,10.1),(1,2,0.2),(2,3,0.2),(3,1,~0.4)]
+      val () =
+        (case Graph.bellmanFord gz 0 of
+             SOME {dist, pred} =>
+               (checkReal "bellmanFord distance" (10.1, Array.sub (dist, 1));
+                checkIntList "bellmanFord predecessors" ([~1,0,1,2], arrToList pred))
+           | NONE => check "bellmanFord zero cycle is not negative" false)
+      val () =
+        (case Graph.shortestPath gz {from = 0, to = 3} of
+             SOME (path, cost) =>
+               (checkIntList "shortestPath route" ([0,1,2,3], path);
+                checkReal "shortestPath cost" (10.5, cost))
+           | NONE => check "shortestPath zero cycle is not negative" false)
+      fun close (a, b) = Real.== (a, b) orelse Real.abs (a - b) <= 1E~9
+      fun closeMat (a, b) =
+        ListPair.all (fn (r, s) => ListPair.all close (r, s))
+                     (matToLists a, matToLists b)
+      val gz' = Graph.fromEdges true 4 [(0,1,~10.5),(1,2,0.7),(2,3,0.7),(3,1,~1.4)]
+      val () =
+        check "johnson zero cycle is not negative"
+          (case Graph.johnson gz' of
+               SOME m => closeMat (m, Graph.floydWarshall gz')
+             | NONE => false)
+      (* a zero cycle through the source leaves it without a predecessor *)
+      val () =
+        check "zero cycle through the source"
+          (case Graph.bellmanFord
+                  (Graph.fromEdges true 3 [(0,1,0.7),(1,2,0.7),(2,0,~1.4)]) 0 of
+               SOME {dist, pred} =>
+                 Real.== (Array.sub (dist, 0), 0.0) andalso Array.sub (pred, 0) = ~1
+             | NONE => false)
+
+      val () = section "small negative cycles are still found"
+      fun negative name es =
+        let val g = Graph.fromEdges true 4 es
+        in
+          check (name ^ ", bellmanFord") (not (Option.isSome (Graph.bellmanFord g 0)));
+          check (name ^ ", johnson") (not (Option.isSome (Graph.johnson g)))
+        end
+      val () = negative "cycle of -1e-9"
+                 [(0,1,10.1),(1,2,0.2),(2,3,0.2),(3,1,~0.400000001)]
+      val () = negative "cycle of -1e-13"
+                 [(0,1,1.0),(1,2,0.2),(2,3,0.2),(3,1,~0.4000000000001)]
+      val () = negative "tiny weights"
+                 [(0,1,1E~20),(1,2,1E~20),(2,3,1E~20),(3,1,~3E~20)]
+      val () = negative "negative self-loop" [(0,1,1.0),(1,1,~1E~6)]
+
+      val () = section "johnson keeps the original weights"
+      val go = Graph.fromEdges true 3 [(0,1,~0.2),(0,2,0.3),(1,0,0.7),(2,0,~0.1)]
+      val () =
+        checkBool "johnson = floydWarshall exactly (decimal weights)"
+          (true, case Graph.johnson go of
+                     SOME m =>
+                       Real.== (Array.sub (Array.sub (m, 0), 1), ~0.2)
+                       andalso Real.== (Array.sub (Array.sub (m, 1), 2), 1.0)
+                       andalso matEq (m, matToLists (Graph.floydWarshall go))
+                   | NONE => false)
+
+      val () = section "bad weights"
+      fun raisesGraph name f =
+        check name ((ignore (f ()); false) handle Graph.Graph _ => true | _ => false)
+      val nan = Real.posInf - Real.posInf
+      val () = raisesGraph "addEdge rejects NaN"
+                 (fn () => Graph.addEdge (Graph.empty {directed = true, n = 2})
+                             {from = 0, to = 1, weight = nan})
+      val () = raisesGraph "mst with a NaN weight"
+                 (fn () => Graph.mst (Graph.fromEdges false 3 [(0,1,nan),(0,2,1.0)]))
+      val () = raisesGraph "maxFlow rejects a negative capacity"
+                 (fn () => Graph.maxFlow (Graph.fromEdges true 2 [(0,1,5.0),(0,1,~3.0)])
+                             {source = 0, sink = 1})
+      val () = checkReal "maxFlow accepts a zero capacity"
+                 (5.0, Graph.maxFlow (Graph.fromEdges true 2 [(0,1,5.0),(0,1,0.0)])
+                         {source = 0, sink = 1})
+      (* Poly/ML 5.9.2 reads 2.220446049250313E~16, once the constant here, as half. *)
+      (* a cycle of weight -6 * 2^-52; the limit here is about -8 * 2^-52 *)
+      val drift = 6.0 / 4503599627370496.0
+      val () = checkBool "a cycle negative only by rounding is accepted"
+                 (true, Option.isSome (Graph.bellmanFord
+                          (Graph.fromEdges true 2 [(0,1,1.0), (1,0,~1.0 - drift)]) 0))
     in
       ()
     end

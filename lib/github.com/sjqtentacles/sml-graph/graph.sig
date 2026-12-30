@@ -48,7 +48,7 @@ sig
   val addVertex   : t -> int * t
 
   (* Add a weighted edge. In an undirected graph both directions are recorded.
-     Raises `Graph` if an endpoint is out of range. *)
+     Raises `Graph` if an endpoint is out of range or the weight is NaN. *)
   val addEdge     : t -> {from : int, to : int, weight : real} -> t
 
   (* `fromEdges directed n edges` builds the graph on 0..n-1 with the given
@@ -97,7 +97,7 @@ sig
 
   (* Maximum flow from source to sink in a directed graph whose edge weights
      are non-negative capacities (Edmonds-Karp: BFS augmenting paths).
-     Parallel arcs' capacities sum. *)
+     Parallel arcs' capacities sum. Raises `Graph` on a negative capacity. *)
   val maxFlow     : t -> {source : int, sink : int} -> real
 
   (* ---- Shortest paths ---- *)
@@ -108,7 +108,12 @@ sig
      or `~1` for the source itself and for any unreachable vertex. The arrays
      returned are fresh, indexed by vertex id, and of length `numVertices`.
      Equal-cost ties are broken deterministically by the ascending-id rule, so
-     the predecessor arrays are identical across compilers. *)
+     the predecessor arrays are identical across compilers.
+
+     `bellmanFord`, `johnson` and `shortestPath` allow for rounding when they look
+     for negative cycles: a cycle whose weight is within a few units of rounding
+     of zero, relative to the sum of its absolute weights, counts as zero. So
+     0.2 + 0.2 - 0.4 around a cycle is not a negative cycle. *)
 
   (* Single-source shortest paths from `src` over NON-NEGATIVE edge weights,
      using the vendored sml-pqueue (Dijkstra). Raises `Graph` if `src` is out

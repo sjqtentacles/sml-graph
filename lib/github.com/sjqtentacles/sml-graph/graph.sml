@@ -50,6 +50,7 @@ struct
     let
       val () = checkV g from
       val () = checkV g to
+      val () = if Real.isNan weight then raise Graph "edge weight is NaN" else ()
       fun upd (i, cur) =
         if i = from then insAdj (to, weight) cur
         else if (not directed) andalso i = to then insAdj (from, weight) cur
@@ -340,7 +341,8 @@ struct
           (fn (u, lst) =>
              List.app
                (fn (v, w) =>
-                  Array2.update (cap, u, v, Array2.sub (cap, u, v) + w))
+                  if w < 0.0 then raise Graph "maxFlow: negative capacity"
+                  else Array2.update (cap, u, v, Array2.sub (cap, u, v) + w))
                lst)
           adj
 
@@ -454,10 +456,85 @@ struct
       {dist = dist, pred = pred}
     end
 
-  (* Bellman-Ford from `src`. Relax all edges up to n-1 times (early-exit once a
-     pass makes no change), then one extra pass: if any edge can still relax,
-     a negative-weight cycle is reachable from `src`. Edges are scanned in
-     (source vertex, ascending neighbour) order for deterministic predecessors. *)
+  (* Relax every arc to a fixed point, starting from the distances in `dist`
+     (updated in place, with predecessors in `pred`, initially all ~1). Returns
+     false iff there is a negative-weight cycle.
+
+     Rounding makes the distance around a cycle of weight zero drift down by a
+     few ulps on each trip, so an improvement alone does not prove a negative
+     cycle. An improvement small enough to be rounding, and any improvement after
+     the n passes that suffice in exact arithmetic, is therefore accepted only if
+     it does not close a cycle of predecessors. If it does, the weight of that
+     cycle decides: negative beyond rounding means false, otherwise the arc is
+     skipped. This also keeps `pred` free of cycles. Arcs are scanned in (source
+     vertex, ascending neighbour) order for deterministic predecessors. *)
+  fun relaxAll (adj : (int * real) list vector, dist, pred) =
+    let
+      exception NegativeCycle
+      val n = Vector.length adj
+      val macheps = 1.0 / 4503599627370496.0
+      val predW = Array.array (n, 0.0)       (* weight of the arc from pred *)
+      val maxW =
+        Vector.foldl
+          (fn (lst, m) => List.foldl (fn ((_, w), m) => Real.max (m, Real.abs w)) m lst)
+          0.0 adj
+      (* bounds the rounding error of any path of at most n arcs *)
+      val noise = 4.0 * macheps * real n * real n * maxW
+
+      (* Would the arc u -> v of weight w close a cycle of predecessors? *)
+      fun closesCycle (u, v, w) =
+        let
+          fun walk (x, len, total, size) =
+            if x = v then
+              if total < ~2.0 * macheps * real len * size then raise NegativeCycle
+              else true
+            else if len > n then raise NegativeCycle   (* already in a cycle *)
+            else
+              let val p = Array.sub (pred, x)
+              in
+                if p = ~1 then false
+                else
+                  let val pw = Array.sub (predW, x)
+                  in walk (p, len + 1, total + pw, size + Real.abs pw) end
+              end
+        in walk (u, 1, w, Real.abs w) end
+
+      fun pass checkAll =
+        let
+          val changed = ref false
+          fun relax u (v, w) =
+            let
+              val nd = Array.sub (dist, u) + w
+              val dv = Array.sub (dist, v)
+            in
+              if nd < dv
+                 andalso not ((checkAll orelse not (dv - nd > noise))
+                              andalso closesCycle (u, v, w))
+              then
+                ( Array.update (dist, v, nd)
+                ; Array.update (pred, v, u)
+                ; Array.update (predW, v, w)
+                ; changed := true )
+              else ()
+            end
+          val () =
+            Vector.appi
+              (fn (u, lst) =>
+                 if Real.== (Array.sub (dist, u), Real.posInf) then ()
+                 else List.app (relax u) lst)
+              adj
+        in
+          !changed
+        end
+      (* Past n passes only rounding-sized changes can remain; n more passes are
+         plenty for those. *)
+      fun iterate k =
+        if k < n + n + 2 andalso pass (k >= n) then iterate (k + 1) else ()
+    in
+      (iterate 0; true) handle NegativeCycle => false
+    end
+
+  (* Bellman-Ford from `src`. *)
   fun bellmanFord (g as {adj, ...} : t) src =
     let
       val () = checkV g src
@@ -465,50 +542,8 @@ struct
       val dist = Array.array (n, Real.posInf)
       val pred = Array.array (n, ~1)
       val () = Array.update (dist, src, 0.0)
-      fun relaxOnce () =
-        let
-          val changed = ref false
-          val () =
-            Vector.appi
-              (fn (u, lst) =>
-                 if Real.== (Array.sub (dist, u), Real.posInf) then ()
-                 else
-                   List.app
-                     (fn (v, w) =>
-                        let val nd = Array.sub (dist, u) + w
-                        in if nd < Array.sub (dist, v) then
-                             ( Array.update (dist, v, nd)
-                             ; Array.update (pred, v, u)
-                             ; changed := true )
-                           else ()
-                        end)
-                     lst)
-              adj
-        in
-          !changed
-        end
-      fun iterate 0 = ()
-        | iterate k = if relaxOnce () then iterate (k - 1) else ()
-      val () = iterate (n - 1)
-      fun anyRelax () =
-        let
-          val found = ref false
-          val () =
-            Vector.appi
-              (fn (u, lst) =>
-                 if Real.== (Array.sub (dist, u), Real.posInf) then ()
-                 else
-                   List.app
-                     (fn (v, w) =>
-                        if Array.sub (dist, u) + w < Array.sub (dist, v)
-                        then found := true else ())
-                     lst)
-              adj
-        in
-          !found
-        end
     in
-      if anyRelax () then NONE else SOME {dist = dist, pred = pred}
+      if relaxAll (adj, dist, pred) then SOME {dist = dist, pred = pred} else NONE
     end
 
   (* Floyd-Warshall. Parallel edges collapse to their minimum weight. The
@@ -560,57 +595,24 @@ struct
 
   (* Johnson's algorithm: reweight with a potential h obtained from a virtual
      super-source (Bellman-Ford), then run Dijkstra from every vertex on the
-     non-negative reweighted graph and undo the reweighting. NONE on a negative
+     non-negative reweighted graph. NONE on a negative
      cycle. The super-source has a zero-weight arc to every vertex, which is
      equivalent to initialising all potentials to 0.0 (no graph copy needed). *)
   fun johnson ({adj, ...} : t) =
     let
       val n = Vector.length adj
       val h = Array.array (n, 0.0)
-      val verts = List.tabulate (n, fn x => x)
-      fun relaxOnce () =
-        let
-          val changed = ref false
-          val () =
-            Vector.appi
-              (fn (u, lst) =>
-                 List.app
-                   (fn (v, w) =>
-                      let val nd = Array.sub (h, u) + w
-                      in if nd < Array.sub (h, v)
-                         then (Array.update (h, v, nd); changed := true)
-                         else ()
-                      end)
-                   lst)
-              adj
-        in
-          !changed
-        end
-      (* n vertices + virtual source = n+1, so n relaxation passes suffice. *)
-      fun iterate 0 = ()
-        | iterate k = if relaxOnce () then iterate (k - 1) else ()
-      val () = iterate n
-      fun anyRelax () =
-        let
-          val found = ref false
-          val () =
-            Vector.appi
-              (fn (u, lst) =>
-                 List.app
-                   (fn (v, w) =>
-                      if Array.sub (h, u) + w < Array.sub (h, v)
-                      then found := true else ())
-                   lst)
-              adj
-        in
-          !found
-        end
-      (* Dijkstra over reweighted edges w'(u,v) = w + h(u) - h(v) >= 0. *)
+      val feasible = relaxAll (adj, h, Array.array (n, ~1))
+      (* Dijkstra over reweighted edges w'(u,v) = w + h(u) - h(v), which is >= 0
+         up to rounding. `total` carries the sum of the original weights along the
+         chosen path, so the reweighting never has to be undone. *)
       fun dijkstraRW src =
         let
           val dist = Array.array (n, Real.posInf)
+          val total = Array.array (n, Real.posInf)
           val done = Array.array (n, false)
           val () = Array.update (dist, src, 0.0)
+          val () = Array.update (total, src, 0.0)
           fun loop q =
             case DistPQ.deleteMin q of
                 NONE => ()
@@ -623,44 +625,23 @@ struct
                            (fn ((v, w), acc) =>
                               let
                                 val rw = w + Array.sub (h, u) - Array.sub (h, v)
-                                val nd = d + rw
+                                val nd = d + Real.max (rw, 0.0)
                               in
                                 if nd < Array.sub (dist, v) then
                                   ( Array.update (dist, v, nd)
+                                  ; Array.update (total, v, Array.sub (total, u) + w)
                                   ; DistPQ.insert ((nd, v), acc) )
                                 else acc
                               end)
                            q' (Vector.sub (adj, u))) )
         in
           loop (DistPQ.insert ((0.0, src), DistPQ.empty));
-          dist
+          total
         end
     in
-      if anyRelax () then NONE
+      if not feasible then NONE
       else
-        let
-          val out = Array.tabulate (n, fn _ => Array.array (n, Real.posInf))
-          val () =
-            List.app
-              (fn u =>
-                 let
-                   val d' = dijkstraRW u
-                   val ru = Array.sub (out, u)
-                 in
-                   List.app
-                     (fn v =>
-                        let val dv = Array.sub (d', v)
-                        in if Real.== (dv, Real.posInf) then ()
-                           else Array.update
-                                  (ru, v,
-                                   dv + Array.sub (h, v) - Array.sub (h, u))
-                        end)
-                     verts
-                 end)
-              verts
-        in
-          SOME out
-        end
+        SOME (Array.tabulate (n, dijkstraRW))
     end
 
   (* Reconstruct a shortest path via Bellman-Ford predecessors (so negative
